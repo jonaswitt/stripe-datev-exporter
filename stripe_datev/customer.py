@@ -78,6 +78,11 @@ country_codes_eu = [
   "CY"
 ]
 
+es_canary_islands = [
+  "TF",
+
+]
+
 
 def getAccountingProps(customer, invoice=None, checkout_session=None):
   props = {
@@ -94,8 +99,19 @@ def getAccountingProps(customer, invoice=None, checkout_session=None):
   else:
     props["customer_account"] = config.sammel_debitor
 
-  address = customer.address or customer.shipping.address
+  # address = customer.address or customer.shipping.address
+  address = customer.address
+  if invoice is not None:
+    if invoice.customer_address is not None:
+      address = invoice.customer_address
+    elif invoice.customer_shipping is not None and invoice.customer_shipping.address is not None:
+      address = invoice.customer_shipping.address
+
+  # print(invoice)
+  if address is None:
+    print("Warning: customer without address", customer.id)
   country = address.country
+  state = address.state
 
   invoice_tax = None
   if invoice is not None:
@@ -147,7 +163,10 @@ def getAccountingProps(customer, invoice=None, checkout_session=None):
         print("Warning: tax on invoice of reverse charge customer",
               invoice.get("id", "n/a") if invoice is not None else "n/a")
       if country in country_codes_eu and vat_id is None:
-        print("Warning: EU reverse charge customer without VAT ID", customer.id)
+        if country == "ES" and state in es_canary_islands:
+          print("Warning: Canary Islands customer without VAT ID", customer.id)
+        else:
+          print("Warning: EU reverse charge customer without VAT ID", customer.id)
 
     if country in country_codes_eu and vat_id is not None:
       props["revenue_account"] = config.account_rev_eu_reverse
