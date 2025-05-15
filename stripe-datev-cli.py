@@ -29,6 +29,7 @@ from stripe_datev.utils.print import print_json
 
 from stripe_datev.xml import create_xml
 from stripe_datev.zip import zip_compressed_pdfs
+import zipfile
 
 
 dotenv.load_dotenv()
@@ -342,6 +343,24 @@ class StripeDatevCli(object):
     #     continue
     #   with open(filePath, "wb") as fp:
     #     fp.write(r.content)
+
+    # Create a ZIP file containing specific files from the datev directory
+    zip_filename = os.path.join(out_dir_dl, f"EXTF_{thisMonth}.zip")
+    with zipfile.ZipFile(zip_filename, 'w') as zipf:
+        files_to_zip = [
+            f"EXTF_{thisMonth}_Payouts.csv",
+            f"EXTF_{thisMonth}_Balance_Transactions.csv",
+            f"EXTF_{thisMonth}_combined_revenue.csv"
+        ]
+        for file_name in files_to_zip:
+            file_path = os.path.join(datevDir, file_name)
+            if os.path.exists(file_path):
+                zipf.write(file_path, arcname=file_name)
+                print(f"Added {file_name} to {zip_filename}")
+            else:
+                print(f"File {file_name} not found, skipping.")
+
+    print(f"ZIP file created: {zip_filename}")
 
   def validate_customers(self, argv):
     stripe_datev.customer.validate_customers()
