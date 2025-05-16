@@ -96,8 +96,10 @@ class StripeDatevCli(object):
       stripe_datev.config.accounting_tz).strftime("%Y-%m")
 
     out_dir_dl = os.path.join(out_dir, thisMonth)
-    if not os.path.exists(out_dir_dl):
-      os.mkdir(out_dir_dl)
+    if os.path.exists(out_dir_dl):
+      raise FileExistsError(f"Directory {out_dir_dl} already exists. Please remove it first or choose a different month/year.")
+    else:
+      os.makedirs(out_dir_dl)
 
     invoices = list(
       reversed(list(stripe_datev.invoices.listFinalizedInvoices(fromTime, toTime, customer))))
