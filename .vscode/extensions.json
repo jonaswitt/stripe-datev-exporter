@@ -1,6 +1,5 @@
 {
   "recommendations": [
-    "ms-python.python",
-    "ms-python.autopep8"
+   "ms-python.autopep8"
   ]
 }

@@ -5,8 +5,5 @@
   "[python]": {
     "editor.defaultFormatter": "ms-python.autopep8"
   },
-  "autopep8.args": [
-    "--indent-size=2",
-    "--ignore=E121"
-  ],
+  "autopep8.args": ["--indent-size=2", "--ignore=E121"]
 }

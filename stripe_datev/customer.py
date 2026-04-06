@@ -1,5 +1,6 @@
-from datetime import datetime, timezone
 import sys
+from datetime import datetime, timezone
+
 import stripe
 
 from stripe_datev import config, output
@@ -42,7 +43,7 @@ def getCustomerTaxId(customer):
     if customer.id in tax_ids_cached:
       return tax_ids_cached[customer.id]
     ids = stripe.Customer.list_tax_ids(customer.id, limit=10).data
-    tax_id = ids[0].value if len(ids) > 0 else None
+    tax_id = ids[0]["value"] if len(ids) > 0 else None
     tax_ids_cached[customer.id] = tax_id
   return tax_id
 
@@ -74,6 +75,12 @@ country_codes_eu = [
   "SI",
   "ES",
   "SE",
+  "CY"
+]
+
+es_canary_islands = [
+  "TF",
+
 ]
 
 
@@ -82,15 +89,29 @@ def getAccountingProps(customer, invoice=None, checkout_session=None):
     "vat_region": "World",
   }
 
-  if (invoice is None or datetime.fromtimestamp(invoice.status_transitions.finalized_at, timezone.utc) >= datetime(2022, 1, 1, 0, 0).astimezone(config.accounting_tz)):
+  if invoice is None or datetime.fromtimestamp(
+      invoice.status_transitions.finalized_at, timezone.utc
+  ) >= datetime(2023, 10, 1, 0, 0).astimezone(config.accounting_tz):
     if not customer.metadata.get("accountNumber", None):
+      print(customer)
       raise Exception("Expected 'accountNumber' in metadata")
     props["customer_account"] = customer.metadata["accountNumber"]
   else:
-    props["customer_account"] = "10001"
+    props["customer_account"] = config.sammel_debitor
 
-  address = customer.address or customer.shipping.address
+  # address = customer.address or customer.shipping.address
+  address = customer.address
+  if invoice is not None:
+    if invoice.customer_address is not None:
+      address = invoice.customer_address
+    elif invoice.customer_shipping is not None and invoice.customer_shipping.address is not None:
+      address = invoice.customer_shipping.address
+
+  # print(invoice)
+  if address is None:
+    print("Warning: customer without address", customer.id)
   country = address.country
+  state = address.state
 
   invoice_tax = None
   if invoice is not None:
@@ -113,6 +134,7 @@ def getAccountingProps(customer, invoice=None, checkout_session=None):
     "tax_exempt": tax_exempt,
     "invoice_tax": invoice_tax,
     "datev_tax_key": "",
+    "prap_datev_tax_key": config.prap_datev_tax_key
   })
 
   if country == "DE":
@@ -120,15 +142,15 @@ def getAccountingProps(customer, invoice=None, checkout_session=None):
       print("Warning: no tax in DE invoice", invoice["id"])
     if tax_exempt != "none":
       print("Warning: DE customer tax status is", tax_exempt, customer.id)
-    props["revenue_account"] = "8400"
-    # props["datev_tax_key"] = "9"
+    props["revenue_account"] = config.account_rev_germany
+    props["datev_tax_key"] = config.datev_tax_key_rev_germany
     props["vat_region"] = "DE"
     return props
 
   if country in country_codes_eu:
     props["vat_region"] = "EU"
 
-  if tax_exempt == "reverse" or tax_exempt == "exempt" or invoice_tax is None or invoice_tax == 0:
+  if (tax_exempt == "reverse" or tax_exempt == "exempt" or invoice_tax is None or (invoice_tax == 0 and invoice.get("total") != 0)):
     if invoice is not None:
       if tax_exempt == "exempt":
         print("Warning: tax exempt customer, treating like 'reverse'", customer.id)
@@ -141,25 +163,31 @@ def getAccountingProps(customer, invoice=None, checkout_session=None):
         print("Warning: tax on invoice of reverse charge customer",
               invoice.get("id", "n/a") if invoice is not None else "n/a")
       if country in country_codes_eu and vat_id is None:
-        print("Warning: EU reverse charge customer without VAT ID", customer.id)
+        if country == "ES" and state in es_canary_islands:
+          print("Warning: Canary Islands customer without VAT ID", customer.id)
+        else:
+          print("Warning: EU reverse charge customer without VAT ID", customer.id)
 
     if country in country_codes_eu and vat_id is not None:
-      props["revenue_account"] = "8336"
+      props["revenue_account"] = config.account_rev_eu_reverse
+      props["datev_tax_key"] = config.datev_tax_key_rev_eu_reverse
     else:
-      props["revenue_account"] = "8338"
+      props["revenue_account"] = config.account_rev_world
+      props["datev_tax_key"] = config.datev_tax_key_rev_word
 
-    props["datev_tax_key"] = "40"
     return props
 
   elif tax_exempt == "none":
     # print("Warning: configure taxation for", country, "customer", customer.id)
+    props["revenue_account"] = config.account_rev_moss
+    props["datev_tax_key"] = config.datev_tax_key_rev_moss
     # Unter Bagtellgrenze MOSS
     pass
 
   else:
     print("Warning: unknown tax status for customer", customer.id)
 
-  props["revenue_account"] = "8400"
+    props["revenue_account"] = config.account_rev_germany
   return props
 
 

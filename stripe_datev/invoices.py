@@ -1,34 +1,41 @@
 import json
-from stripe_datev import recognition, csv
+from stripe_datev import csv_export, recognition
 import stripe
 import decimal
 import math
 from datetime import datetime, timedelta, timezone
+
+from stripe_datev.helpers.invoicehelpers import get_revenue_line_item, op_switcher
+from stripe_datev.utils.print import print_json
 from . import customer, output, dateparser, config
 import datedelta
 
 invoices_cached = {}
 
 
-def listFinalizedInvoices(fromTime, toTime):
+def listFinalizedInvoices(fromTime, toTime, customer=None):
+  # return []
+
   invoices = stripe.Invoice.list(
     created={
+      "gte": int(fromTime.timestamp()),
       "lt": int(toTime.timestamp())
     },
-    due_date={
-      "gte": int(fromTime.timestamp()),
-    },
+    customer=customer,
+    # due_date={
+    #     "gte": int(fromTime.timestamp()),
+    # },
     expand=["data.customer", "data.customer.tax_ids"]
   ).auto_paging_iter()
 
   for invoice in invoices:
     if invoice.status == "draft":
       continue
-    finalized_date = datetime.fromtimestamp(
-      invoice.status_transitions.finalized_at, timezone.utc).astimezone(config.accounting_tz)
-    if finalized_date < fromTime or finalized_date >= toTime:
-      # print("Skipping invoice {}, created {} finalized {} due {}".format(invoice.id, created_date, finalized_date, due_date))
-      continue
+    # finalized_date = datetime.fromtimestamp(
+    #   invoice.status_transitions.finalized_at, timezone.utc).astimezone(config.accounting_tz)
+    # if finalized_date < fromTime or finalized_date >= toTime:
+    #   # print("Skipping invoice {}, created {} finalized {} due {}".format(invoice.id, created_date, finalized_date, due_date))
+    #   continue
     invoices_cached[invoice.id] = invoice
     yield invoice
 
@@ -59,50 +66,9 @@ def retrieveTaxRate(id):
   return tax_rate
 
 
-def getLineItemRecognitionRange(line_item, invoice):
-  created = datetime.fromtimestamp(invoice.created, timezone.utc)
-
-  start = None
-  end = None
-  if "period" in line_item:
-    start = datetime.fromtimestamp(line_item["period"]["start"], timezone.utc)
-    end = datetime.fromtimestamp(line_item["period"]["end"], timezone.utc)
-  if start == end:
-    start = None
-    end = None
-
-  # if start is None and end is None:
-  #   desc_parts = line_item.get("description", "").split(";")
-  #   if len(desc_parts) >= 3:
-  #     date_parts = desc_parts[-1].strip().split(" ")
-  #     start = accounting_tz.localize(datetime.strptime("{} {} {}".format(date_parts[1], date_parts[2][:-2], date_parts[3]), "%b %d %Y"))
-  #     end = start + timedelta(seconds=24 * 60 * 60 - 1)
-
-  if start is None and end is None:
-    try:
-      date_range = dateparser.find_date_range(line_item.get(
-        "description"), created, tz=config.accounting_tz)
-      if date_range is not None:
-        start, end = date_range
-
-    except Exception as ex:
-      print(ex)
-      pass
-
-  if start is None and end is None:
-    print("Warning: unknown period for line item --",
-          invoice.id, line_item.get("description"))
-    start = created
-    end = created
-
-  # else:
-  #   print("Period", start, end, "--", line_item.get("description"))
-
-  return start.astimezone(config.accounting_tz), end.astimezone(config.accounting_tz)
-
-
 def createRevenueItems(invs):
   revenue_items = []
+
   for invoice in invs:
     if invoice["metadata"].get("stripe-datev-exporter:ignore", "false") == "true":
       print("Skipping invoice {} (ignore)".format(invoice.id))
@@ -119,13 +85,17 @@ def createRevenueItems(invs):
 
     credited_at = None
     credited_amount = None
-    if invoice.post_payment_credit_notes_amount > 0:
-      cns = stripe.CreditNote.list(invoice=invoice.id).data
-      assert len(cns) == 1
-      credited_at = datetime.fromtimestamp(
-        cns[0].created, timezone.utc).astimezone(config.accounting_tz)
-      credited_amount = decimal.Decimal(
-        invoice.post_payment_credit_notes_amount) / 100
+    # if invoice.post_payment_credit_notes_amount > 0 or invoice.pre_payment_credit_notes_amount > 0:
+    #   cns = stripe.CreditNote.list(invoice=invoice.id).data
+    #   assert len(cns) == 1
+    #   credited_at = datetime.fromtimestamp(
+    #     cns[0].created, timezone.utc).astimezone(config.accounting_tz)
+    #   amount = 0
+    #   if invoice.post_payment_credit_notes_amount > 0:
+    #     amount += invoice.post_payment_credit_notes_amount
+    #   if invoice.pre_payment_credit_notes_amount > 0:
+    #     amount += invoice.pre_payment_credit_notes_amount
+    #   credited_amount = decimal.Decimal(amount) / 100
 
     line_items = []
 
@@ -144,15 +114,6 @@ def createRevenueItems(invs):
     finalized_date = datetime.fromtimestamp(
       invoice.status_transitions.finalized_at, timezone.utc).astimezone(config.accounting_tz)
 
-    invoice_discount = decimal.Decimal(0)
-    coupon = (invoice.get("discount", None) or {}).get("coupon", None)
-    if coupon is not None:
-      if coupon.get("percent_off", None):
-        invoice_discount = decimal.Decimal(coupon["percent_off"])
-      elif coupon.get("amount_off", None):
-        invoice_discount = decimal.Decimal(coupon["amount_off"]) / 100 / (
-          decimal.Decimal(invoice.subtotal_excluding_tax) / 100) * 100
-
     is_subscription = invoice.get("subscription", None) is not None
 
     if invoice.lines.has_more or any(len(li.get("discounts", [])) > 0 for li in invoice.lines):
@@ -161,42 +122,8 @@ def createRevenueItems(invs):
       lines = invoice.lines
 
     for line_item_idx, line_item in enumerate(lines):
-      text = "Invoice {} / {}".format(invoice.number,
-                                      line_item.get("description", ""))
-      start, end = getLineItemRecognitionRange(line_item, invoice)
-
-      li_amount = decimal.Decimal(line_item["amount"]) / 100
-      line_item_discount = decimal.Decimal(0)
-      coupon = line_item["discounts"][0].get(
-        "coupon", None) if len(line_item["discounts"]) > 0 else None
-      if coupon is not None:
-        if coupon.get("percent_off", None):
-          line_item_discount = decimal.Decimal(coupon["percent_off"])
-        elif coupon.get("amount_off", None):
-          line_item_discount = decimal.Decimal(
-            coupon["amount_off"]) / 100 / li_amount * 100
-      # TODO: combine line item and invoice discounts?
-      line_item_discount_factor = (
-        1 - invoice_discount / 100) * (1 - line_item_discount / 100)
-
-      discounted_li_net = li_amount * line_item_discount_factor
-      discounted_li_total = discounted_li_net
-      if len(line_item["tax_amounts"]) > 0:
-        assert len(line_item["tax_amounts"]) == 1
-        li_tax = decimal.Decimal(line_item["tax_amounts"][0]["amount"]) / 100
-        if not line_item["tax_amounts"][0]["inclusive"]:
-          discounted_li_total += li_tax
-        else:
-          discounted_li_net -= li_tax
-
-      line_items.append({
-        "line_item_idx": line_item_idx,
-        "recognition_start": start,
-        "recognition_end": end,
-        "amount_net": discounted_li_net,
-        "text": text,
-        "amount_with_tax": discounted_li_total
-      })
+      line_items.append(get_revenue_line_item(
+        invoice, line_item, line_item_idx))
 
     revenue_items.append({
       "id": invoice.id,
@@ -232,13 +159,32 @@ def createAccountingRecords(revenue_item):
   number = revenue_item["number"]
   eu_vat_id = accounting_props["vat_id"] or ""
 
+  if accounting_props["tax_exempt"] == "none" and accounting_props["country"] != "DE":
+    eu_vat_id = accounting_props["country"] or ""
+
   records = []
 
-  if amount_with_tax > 0:
+  if amount_with_tax == 0 and config.book_0_invoices:
+    for key in ["S", "H"]:
+      records.append({
+        "date": created,
+        "Umsatz (ohne Soll/Haben-Kz)": output.formatDecimal(0.01),
+        "Soll/Haben-Kennzeichen": key,
+        "WKZ Umsatz": "EUR",
+        "Konto": accounting_props["customer_account"],
+        "Gegenkonto (ohne BU-Schlüssel)": accounting_props["revenue_account"],
+        "BU-Schlüssel": accounting_props["datev_tax_key"],
+        "Buchungstext": text,
+        "Belegfeld 1": number,
+        "EU-Land u. UStID": eu_vat_id,
+      })
+    return records
+
+  if amount_with_tax != 0:
     records.append({
       "date": created,
-      "Umsatz (ohne Soll/Haben-Kz)": output.formatDecimal(amount_with_tax),
-      "Soll/Haben-Kennzeichen": "S",
+      "Umsatz (ohne Soll/Haben-Kz)": output.formatDecimal(abs(amount_with_tax)),
+      "Soll/Haben-Kennzeichen": op_switcher("S", amount_with_tax),
       "WKZ Umsatz": "EUR",
       "Konto": accounting_props["customer_account"],
       "Gegenkonto (ohne BU-Schlüssel)": accounting_props["revenue_account"],
@@ -252,8 +198,8 @@ def createAccountingRecords(revenue_item):
       print("Voided", text, "Created", created, 'Voided', voided_at)
       records.append({
         "date": voided_at,
-        "Umsatz (ohne Soll/Haben-Kz)": output.formatDecimal(amount_with_tax),
-        "Soll/Haben-Kennzeichen": "H",
+        "Umsatz (ohne Soll/Haben-Kz)": output.formatDecimal(abs(amount_with_tax)),
+        "Soll/Haben-Kennzeichen": op_switcher("H", amount_with_tax),
         "WKZ Umsatz": "EUR",
         "Konto": accounting_props["customer_account"],
         "Gegenkonto (ohne BU-Schlüssel)": accounting_props["revenue_account"],
@@ -295,52 +241,54 @@ def createAccountingRecords(revenue_item):
       })
 
   # If invoice was voided, marked uncollectible or credited fully in same month,
-  # don't bother with pRAP
+  # don't bother with PRAP
   if voided_at is not None and voided_at.strftime("%Y-%m") == created.strftime("%Y-%m") or \
           marked_uncollectible_at is not None and marked_uncollectible_at.strftime("%Y-%m") == created.strftime("%Y-%m") or \
           credited_at is not None and credited_at.strftime("%Y-%m") == created.strftime("%Y-%m") and credited_amount == amount_with_tax:
     return records
 
   for line_item in line_items:
-    amount_with_tax = line_item["amount_with_tax"]
+    amount_net = line_item["amount_net"]
     recognition_start = line_item["recognition_start"]
     recognition_end = line_item["recognition_end"]
     text = line_item["text"]
 
     months = recognition.split_months(
-      recognition_start, recognition_end, [amount_with_tax])
+      recognition_start, recognition_end, [amount_net])
 
     base_months = list(filter(lambda month: month["start"] <= created, months))
     base_amount = sum(map(lambda month: month["amounts"][0], base_months))
 
-    forward_amount = amount_with_tax - base_amount
+    forward_amount = amount_net - base_amount
 
     forward_months = list(
       filter(lambda month: month["start"] > created, months))
 
-    if len(forward_months) > 0 and forward_amount > 0:
+    if len(forward_months) > 0 and forward_amount != 0:
       records.append({
         "date": created,
-        "Umsatz (ohne Soll/Haben-Kz)": output.formatDecimal(forward_amount),
-        "Soll/Haben-Kennzeichen": "S",
+        "Umsatz (ohne Soll/Haben-Kz)": output.formatDecimal(abs(forward_amount)),
+        "Soll/Haben-Kennzeichen": op_switcher("S", forward_amount),
         "WKZ Umsatz": "EUR",
         "Konto": accounting_props["revenue_account"],
-        "Gegenkonto (ohne BU-Schlüssel)": "990",
-        "Buchungstext": "pRAP nach {} / {}".format("{}..{}".format(forward_months[0]["start"].strftime("%Y-%m"), forward_months[-1]["start"].strftime("%Y-%m")) if len(forward_months) > 1 else forward_months[0]["start"].strftime("%Y-%m"), text),
+        "Gegenkonto (ohne BU-Schlüssel)": config.account_prap,
+        "BU-Schlüssel": accounting_props["prap_datev_tax_key"],
+        "Buchungstext": "PRAP nach {} / {}".format("{}..{}".format(forward_months[0]["start"].strftime("%Y-%m"), forward_months[-1]["start"].strftime("%Y-%m")) if len(forward_months) > 1 else forward_months[0]["start"].strftime("%Y-%m"), text),
         "Belegfeld 1": number,
         "EU-Land u. UStID": eu_vat_id,
       })
 
       for month in forward_months:
         records.append({
-          # If invoice was voided/etc., resolve all pRAP in that month, don't keep going into the future
+          # If invoice was voided/etc., resolve all PRAP in that month, don't keep going into the future
           "date": voided_at or marked_uncollectible_at or credited_at or month["start"],
-          "Umsatz (ohne Soll/Haben-Kz)": output.formatDecimal(month["amounts"][0]),
-          "Soll/Haben-Kennzeichen": "S",
+          "Umsatz (ohne Soll/Haben-Kz)": output.formatDecimal(abs(month["amounts"][0])),
+          "Soll/Haben-Kennzeichen": op_switcher("S", month["amounts"][0]),
           "WKZ Umsatz": "EUR",
-          "Konto": "990",
+          "Konto": config.account_prap,
           "Gegenkonto (ohne BU-Schlüssel)": accounting_props["revenue_account"],
-          "Buchungstext": "pRAP aus {} / {}".format(created.strftime("%Y-%m"), text),
+          "BU-Schlüssel": accounting_props["prap_datev_tax_key"],
+          "Buchungstext": "PRAP aus {} / {}".format(created.strftime("%Y-%m"), text),
           "Belegfeld 1": number,
           "EU-Land u. UStID": eu_vat_id,
         })
@@ -406,7 +354,7 @@ def to_csv(inv):
       props["datev_tax_key"],
     ])
 
-  return csv.lines_to_csv(lines)
+  return csv_export.lines_to_csv(lines)
 
 
 def to_recognized_month_csv2(revenue_items):
@@ -495,7 +443,7 @@ def to_recognized_month_csv2(revenue_items):
                             month["end"] else month["start"]).strftime("%Y-%m-%d")
           lines.append(reverse)
 
-  return csv.lines_to_csv(lines)
+  return csv_export.lines_to_csv(lines)
 
 
 def roundCentsDown(dec):
@@ -536,7 +484,7 @@ def accrualRecords(invoiceDate, invoiceAmount, customerAccount, revenueAccount, 
     "Soll/Haben-Kennzeichen": "S",
     "WKZ Umsatz": "EUR",
     "Konto": str(revenueAccount),
-    "Gegenkonto (ohne BU-Schlüssel)": "990",
+    "Gegenkonto (ohne BU-Schlüssel)": config.account_prap,
     "Buchungstext": accrueText,
   })
 
@@ -553,7 +501,7 @@ def accrualRecords(invoiceDate, invoiceAmount, customerAccount, revenueAccount, 
       "Umsatz (ohne Soll/Haben-Kz)": output.formatDecimal(periodAmount),
       "Soll/Haben-Kennzeichen": "S",
       "WKZ Umsatz": "EUR",
-      "Konto": "990",
+      "Konto": config.account_prap,
       "Gegenkonto (ohne BU-Schlüssel)": str(revenueAccount),
       "Buchungstext": "{} / Aufloesung Rueckstellung Monat {}/{}".format(text, periodsBooked + 1, revenueSpreadMonths),
     })

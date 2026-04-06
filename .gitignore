@@ -38,8 +38,11 @@ pids
 
 # dotenv environment variables file
 .env
+.direnv
+.envrc
 
 .DS_Store
 out/*
+out_old/*
 
 upload*.sh
