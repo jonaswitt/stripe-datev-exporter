@@ -44,5 +44,8 @@ pids
 .DS_Store
 out/*
 out_old/*
+out_ori/*
+
+debug_*.py
 
 upload*.sh

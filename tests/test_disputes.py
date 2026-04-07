@@ -17,7 +17,7 @@ class TestDisputes(unittest.TestCase):
     super(TestDisputes, self).__init__(*args, **kwargs)
     stripe.api_key = os.environ["STRIPE_API_KEY"]
     print(os.environ["STRIPE_API_KEY"])
-    stripe.api_version = "2020-08-27"
+    stripe.api_version = "2026-03-25.dahlia"
     self.start = datetime.datetime(2023, 9, 1).astimezone(config.accounting_tz)
     self.end = datetime.datetime(2023, 10, 1).astimezone(config.accounting_tz)
 

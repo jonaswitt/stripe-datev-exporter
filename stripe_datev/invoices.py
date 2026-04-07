@@ -1,4 +1,3 @@
-import json
 from stripe_datev import csv_export, recognition
 import stripe
 import decimal
@@ -6,38 +5,156 @@ import math
 from datetime import datetime, timedelta, timezone
 
 from stripe_datev.helpers.invoicehelpers import get_revenue_line_item, op_switcher
-from stripe_datev.utils.print import print_json
 from . import customer, output, dateparser, config
 import datedelta
 
 invoices_cached = {}
+pi_to_invoice = {}
+
+
+def find_invoice_by_payment_intent(payment_intent_id):
+  # Check reverse mapping built from cached invoices
+  if payment_intent_id in pi_to_invoice:
+    return pi_to_invoice[payment_intent_id]
+  # Cache miss: use InvoicePayment API
+  try:
+    result = stripe.InvoicePayment.list(
+      payment={"payment_intent": payment_intent_id, "type": "payment_intent"},
+      limit=1,
+    )
+    if result.data:
+      invoice_id = result.data[0].invoice
+      pi_to_invoice[payment_intent_id] = invoice_id
+      return invoice_id
+  except Exception:
+    pass
+  return None
+
+
+def _cache_invoice(invoice):
+  """Cache invoice and build payment_intent reverse mapping."""
+  invoices_cached[invoice.id] = invoice
+  payments = getattr(invoice, "payments", None)
+  if payments and payments.data:
+    for ip in payments.data:
+      if ip.payment.type == "payment_intent":
+        pi_to_invoice[ip.payment.payment_intent] = invoice.id
 
 
 def listFinalizedInvoices(fromTime, toTime, customer=None):
-  # return []
-
   invoices = stripe.Invoice.list(
     created={
       "gte": int(fromTime.timestamp()),
       "lt": int(toTime.timestamp())
     },
     customer=customer,
-    # due_date={
-    #     "gte": int(fromTime.timestamp()),
-    # },
-    expand=["data.customer", "data.customer.tax_ids"]
+    expand=["data.customer", "data.customer.tax_ids", "data.payments"]
   ).auto_paging_iter()
 
   for invoice in invoices:
     if invoice.status == "draft":
       continue
-    # finalized_date = datetime.fromtimestamp(
-    #   invoice.status_transitions.finalized_at, timezone.utc).astimezone(config.accounting_tz)
-    # if finalized_date < fromTime or finalized_date >= toTime:
-    #   # print("Skipping invoice {}, created {} finalized {} due {}".format(invoice.id, created_date, finalized_date, due_date))
-    #   continue
-    invoices_cached[invoice.id] = invoice
+    _cache_invoice(invoice)
     yield invoice
+
+
+# Cutoff: void corrections are only generated for transitions on/after this date.
+# Anything before is handled manually by the accountant via void_cleanup_list.py.
+VOID_CORRECTION_CUTOFF_TS = int(datetime(2026, 3, 1, 0, 0, 0, tzinfo=timezone.utc).timestamp())
+
+
+def list_cross_month_void_corrections(fromTime, toTime):
+  """Yield invoices that were voided OR marked uncollectible in [fromTime, toTime)
+  but were CREATED in an earlier month — these need a correction record because
+  the original revenue booking is in a past export that we can't modify.
+
+  Filtering rules (in order):
+    1. Transition timestamp must be on/after VOID_CORRECTION_CUTOFF_TS.
+       Older transitions are excluded — they go on the manual cleanup list.
+    2. Transition must fall in [fromTime, toTime) (current export window).
+    3. Invoice creation must be STRICTLY before fromTime. Invoices created
+       in the current export month are handled by listFinalizedInvoices,
+       which generates the original booking AND the same-month storno.
+
+  This guarantees no overlap with listFinalizedInvoices: that function only
+  yields invoices created in [fromTime, toTime), and we exclude exactly that range.
+  """
+  for status in ("void", "uncollectible"):
+    results = stripe.Invoice.search(
+      query=f'status:"{status}"',
+      limit=100,
+      expand=["data.customer", "data.customer.tax_ids", "data.payments"],
+    ).auto_paging_iter()
+
+    for invoice in results:
+      if status == "void":
+        transition_ts = invoice.status_transitions.voided_at
+      else:
+        transition_ts = invoice.status_transitions.marked_uncollectible_at
+
+      if transition_ts is None:
+        continue
+      if transition_ts < VOID_CORRECTION_CUTOFF_TS:
+        continue
+
+      transition_dt = datetime.fromtimestamp(
+        transition_ts, timezone.utc).astimezone(config.accounting_tz)
+
+      # Rule 2: transition in current export window
+      if not (fromTime <= transition_dt < toTime):
+        continue
+
+      # Rule 3: created strictly before current export window
+      created_dt = datetime.fromtimestamp(
+        invoice.created, timezone.utc).astimezone(config.accounting_tz)
+      if created_dt >= fromTime:
+        continue
+
+      _cache_invoice(invoice)
+      yield invoice
+
+
+def create_void_correction_records(invoice):
+  """Generate a single Storno record for a cross-month voided/uncollectible invoice.
+
+  Strategy: one record that fully reverses customer ↔ revenue at the transition date.
+  No PRAP handling (deliberate simplification — see project notes).
+  """
+  if invoice.status == "void":
+    transition_ts = invoice.status_transitions.voided_at
+    text_prefix = "Storno (Nachträglich)"
+  elif invoice.status == "uncollectible":
+    transition_ts = invoice.status_transitions.marked_uncollectible_at
+    text_prefix = "Uneinbringlich (Nachträglich)"
+  else:
+    return []
+
+  transition_dt = datetime.fromtimestamp(
+    transition_ts, timezone.utc).astimezone(config.accounting_tz)
+
+  cus = customer.retrieveCustomer(invoice.customer)
+  accounting_props = customer.getAccountingProps(cus, invoice=invoice)
+  amount_with_tax = decimal.Decimal(invoice.total) / 100
+
+  if amount_with_tax == 0:
+    return []
+
+  eu_vat_id = accounting_props["vat_id"] or ""
+  if accounting_props["tax_exempt"] == "none" and accounting_props["country"] != "DE":
+    eu_vat_id = accounting_props["country"] or ""
+
+  return [{
+    "date": transition_dt,
+    "Umsatz (ohne Soll/Haben-Kz)": output.formatDecimal(abs(amount_with_tax)),
+    "Soll/Haben-Kennzeichen": op_switcher("H", amount_with_tax),
+    "WKZ Umsatz": "EUR",
+    "Konto": accounting_props["customer_account"],
+    "Gegenkonto (ohne BU-Schlüssel)": accounting_props["revenue_account"],
+    "BU-Schlüssel": accounting_props["datev_tax_key"],
+    "Buchungstext": "{} Invoice {}".format(text_prefix, invoice.number),
+    "Belegfeld 1": invoice.number,
+    "EU-Land u. UStID": eu_vat_id,
+  }]
 
 
 def retrieveInvoice(id):
@@ -45,11 +162,11 @@ def retrieveInvoice(id):
     if id in invoices_cached:
       return invoices_cached[id]
     invoice = stripe.Invoice.retrieve(
-      id, expand=["customer", "customer.tax_ids"])
-    invoices_cached[invoice.id] = invoice
+      id, expand=["customer", "customer.tax_ids", "payments"])
+    _cache_invoice(invoice)
     return invoice
   elif isinstance(id, stripe.Invoice):
-    invoices_cached[id.id] = id
+    _cache_invoice(id)
     return id
   else:
     raise Exception("Unexpected retrieveInvoice() argument: {}".format(id))
@@ -70,7 +187,7 @@ def createRevenueItems(invs):
   revenue_items = []
 
   for invoice in invs:
-    if invoice["metadata"].get("stripe-datev-exporter:ignore", "false") == "true":
+    if getattr(invoice.metadata, "stripe-datev-exporter:ignore", "false") == "true":
       print("Skipping invoice {} (ignore)".format(invoice.id))
       continue
 
@@ -85,17 +202,6 @@ def createRevenueItems(invs):
 
     credited_at = None
     credited_amount = None
-    # if invoice.post_payment_credit_notes_amount > 0 or invoice.pre_payment_credit_notes_amount > 0:
-    #   cns = stripe.CreditNote.list(invoice=invoice.id).data
-    #   assert len(cns) == 1
-    #   credited_at = datetime.fromtimestamp(
-    #     cns[0].created, timezone.utc).astimezone(config.accounting_tz)
-    #   amount = 0
-    #   if invoice.post_payment_credit_notes_amount > 0:
-    #     amount += invoice.post_payment_credit_notes_amount
-    #   if invoice.pre_payment_credit_notes_amount > 0:
-    #     amount += invoice.pre_payment_credit_notes_amount
-    #   credited_amount = decimal.Decimal(amount) / 100
 
     line_items = []
 
@@ -103,20 +209,23 @@ def createRevenueItems(invs):
     accounting_props = customer.getAccountingProps(cus, invoice=invoice)
     amount_with_tax = decimal.Decimal(invoice.total) / 100
     amount_net = amount_with_tax
-    if invoice.tax:
-      amount_net -= decimal.Decimal(invoice.tax) / 100
+    total_taxes = getattr(invoice, "total_taxes", None) or []
+    invoice_tax = sum(t["amount"] for t in total_taxes)
+    if invoice_tax:
+      amount_net -= decimal.Decimal(invoice_tax) / 100
 
     tax_percentage = None
-    if len(invoice.total_tax_amounts) > 0:
-      rate = retrieveTaxRate(invoice.total_tax_amounts[0]["tax_rate"])
+    if len(total_taxes) > 0 and total_taxes[0]["type"] == "tax_rate_details":
+      rate = retrieveTaxRate(total_taxes[0]["tax_rate_details"]["tax_rate"])
       tax_percentage = decimal.Decimal(rate["percentage"])
 
     finalized_date = datetime.fromtimestamp(
       invoice.status_transitions.finalized_at, timezone.utc).astimezone(config.accounting_tz)
 
-    is_subscription = invoice.get("subscription", None) is not None
+    is_subscription = getattr(invoice, "billing_reason", None) in (
+      "subscription_cycle", "subscription_create", "subscription_update", "subscription_threshold")
 
-    if invoice.lines.has_more or any(len(li.get("discounts", [])) > 0 for li in invoice.lines):
+    if invoice.lines.has_more or any(len(getattr(li, "discounts", []) or []) > 0 for li in invoice.lines):
       lines = invoice.lines.list(expand=["data.discounts"]).auto_paging_iter()
     else:
       lines = invoice.lines
@@ -325,10 +434,17 @@ def to_csv(inv):
     props = customer.getAccountingProps(cus, invoice=invoice)
 
     total = decimal.Decimal(invoice.total) / 100
-    tax = decimal.Decimal(invoice.tax) / 100 if invoice.tax else None
+    total_taxes = getattr(invoice, "total_taxes", None) or []
+    invoice_tax_val = sum(t["amount"] for t in total_taxes)
+    tax = decimal.Decimal(invoice_tax_val) / 100 if invoice_tax_val else None
     total_before_tax = total
     if tax is not None:
       total_before_tax -= tax
+
+    tax_percent = None
+    if len(total_taxes) > 0 and total_taxes[0]["type"] == "tax_rate_details":
+      rate = retrieveTaxRate(total_taxes[0]["tax_rate_details"]["tax_rate"])
+      tax_percent = rate["percentage"]
 
     lines.append([
       invoice.id,
@@ -338,8 +454,8 @@ def to_csv(inv):
 
       format(total_before_tax, ".2f"),
       format(tax, ".2f") if tax else None,
-      format(decimal.Decimal(invoice.tax_percent),
-             ".0f") if "tax_percent" in invoice and invoice.tax_percent else None,
+      format(decimal.Decimal(tax_percent),
+             ".0f") if tax_percent else None,
       format(total, ".2f"),
 
       cus.id,
@@ -414,7 +530,7 @@ def to_recognized_month_csv2(revenue_items):
 
           revenue_item["customer"]["id"],
           customer.getCustomerName(revenue_item["customer"]),
-          revenue_item["customer"].get("address", {}).get("country", ""),
+          getattr(getattr(revenue_item["customer"], "address", None), "country", ""),
 
           accounting_date.strftime("%Y-%m-%d"),
           revenue_type,

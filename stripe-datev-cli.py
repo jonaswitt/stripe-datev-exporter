@@ -1,6 +1,5 @@
 import asyncio
 import decimal
-from functools import reduce
 import sys
 import argparse
 from datetime import datetime, timedelta, timezone
@@ -13,19 +12,15 @@ from stripe_datev.helpers.processing import chunker
 import stripe_datev.invoices
 import stripe_datev.creditnotes
 import stripe_datev.balance_transactions
-import \
-  stripe_datev.charges, \
-  stripe_datev.customer, \
-  stripe_datev.payouts, \
-  stripe_datev.recognition, \
-  stripe_datev.output, \
-  stripe_datev.config, \
-  stripe_datev.transfers \
+import stripe_datev.customer
+import stripe_datev.payouts
+import stripe_datev.output
+import stripe_datev.config
+import stripe_datev.transfers
 
 import os
 import os.path
 import dotenv
-from stripe_datev.utils.print import print_json
 
 from stripe_datev.xml import create_xml
 from stripe_datev.zip import zip_compressed_pdfs
@@ -39,7 +34,7 @@ if "STRIPE_API_KEY" not in os.environ:
   sys.exit(1)
 
 stripe.api_key = os.environ["STRIPE_API_KEY"]
-stripe.api_version = "2020-08-27"
+stripe.api_version = "2026-03-25.dahlia"
 
 out_dir = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'out')
 if stripe.api_key.startswith("sk_test"):
@@ -56,10 +51,6 @@ class StripeDatevCli(object):
     )
     parser.add_argument('command', type=str, help='Subcommand to run', choices=[
       'download',
-      'validate_customers',
-      'fill_account_numbers',
-      'list_accounts',
-      'opos'
     ])
 
     args = parser.parse_args(argv[1:2])
@@ -144,14 +135,6 @@ class StripeDatevCli(object):
         )
       }
 
-    # charges = list(stripe_datev.charges.listChargesRaw(fromTime, toTime))
-    # print("Retrieved {} charge(s), total {} EUR".format(
-    #   len(charges), sum([decimal.Decimal(c.amount) / 100 for c in charges])))
-
-    # direct_charges = list(filter(
-    #   lambda charge: not stripe_datev.charges.chargeHasInvoice(charge), charges))
-    # revenue_items += stripe_datev.charges.createRevenueItems(direct_charges)
-
     # Balance Transactions
 
     disputes = list(
@@ -214,6 +197,16 @@ class StripeDatevCli(object):
       records += stripe_datev.creditnotes.create_creditnote_accounting_records(
         creditnote_rev_item)
 
+    # Cross-month void/uncollectible corrections: invoices created in earlier
+    # months but voided/marked uncollectible in this month.
+    void_corrections = list(
+      stripe_datev.invoices.list_cross_month_void_corrections(fromTime, toTime))
+    print("Retrieved {} cross-month void correction(s), total {} EUR".format(
+      len(void_corrections),
+      sum([decimal.Decimal(i.total) / 100 for i in void_corrections])))
+    for inv in void_corrections:
+      records += stripe_datev.invoices.create_void_correction_records(inv)
+
     records_by_month = {}
     for record in records:
       rev_month = record["date"].strftime("%Y-%m")
@@ -258,23 +251,6 @@ class StripeDatevCli(object):
       stripe_datev.output.writeRecords(os.path.join(
         datevDir, name), records, bezeichung="Stripe Charges/Fees {} from {}".format(trans_month, thisMonth))
 
-    # Datev charges
-
-    # charge_records = stripe_datev.charges.createAccountingRecords(charges)
-
-    # charges_by_month = {}
-    # for record in charge_records:
-    #   month = record["date"].strftime("%Y-%m")
-    #   charges_by_month[month] = charges_by_month.get(month, []) + [record]
-
-    # for month, records in charges_by_month.items():
-    #   if month == thisMonth:
-    #     name = "EXTF_{}_Charges.csv".format(thisMonth)
-    #   else:
-    #     name = "EXTF_{}_Charges_From_{}.csv".format(month, thisMonth)
-    #   stripe_datev.output.writeRecords(os.path.join(
-    #     datevDir, name), records, bezeichung="Stripe Charges/Fees {} from {}".format(month, thisMonth))
-
     # Datev transfers
 
     transfers = list(stripe_datev.transfers.listTransfersRaw(fromTime, toTime))
@@ -314,37 +290,25 @@ class StripeDatevCli(object):
 
     # PDF
 
+    skip_pdf = os.environ.get("SKIP_PDF", "0") == "1"
+
     pdfDir = os.path.join(out_dir_dl, 'pdf')
     if not os.path.exists(pdfDir):
       os.mkdir(pdfDir)
 
-    asyncio.run(save_files.save_files(
-      invoices, "invoice_pdf", invoice_guid_dict, pdfDir))
-    asyncio.run(save_files.save_files(
-      creditnotes, "pdf", invoice_guid_dict, pdfDir))
+    if not skip_pdf:
+      asyncio.run(save_files.save_files(
+        invoices, "invoice_pdf", invoice_guid_dict, pdfDir))
+      asyncio.run(save_files.save_files(
+        creditnotes, "pdf", invoice_guid_dict, pdfDir))
 
-    keys = list(invoice_guid_dict.keys())
-    for i, work_set in enumerate(chunker(keys, 500)):
-      create_xml(pdfDir, work_set, i, invoice_guid_dict, year, month)
-      zip_compressed_pdfs(os.path.join(out_dir_dl, f"{thisMonth}_XML_compr_{i}.zip"),
-                          pdfDir, i, work_set, thisMonth)
-
-    # for charge in charges:
-    #   fileName = "{} {}.html".format(datetime.fromtimestamp(
-    #     charge.created, timezone.utc).strftime("%Y-%m-%d"), charge.receipt_number or charge.id)
-    #   filePath = os.path.join(pdfDir, fileName)
-    #   if os.path.exists(filePath):
-    #     # print("{} exists, skipping".format(filePath))
-    #     continue
-
-    #   pdfLink = charge["receipt_url"]
-    #   print("Downloading {} to {}".format(pdfLink, filePath))
-    #   r = requests.get(pdfLink)
-    #   if r.status_code != 200:
-    #     print("HTTP status {}".format(r.status_code))
-    #     continue
-    #   with open(filePath, "wb") as fp:
-    #     fp.write(r.content)
+      keys = list(invoice_guid_dict.keys())
+      for i, work_set in enumerate(chunker(keys, 500)):
+        create_xml(pdfDir, work_set, i, invoice_guid_dict, year, month)
+        zip_compressed_pdfs(os.path.join(out_dir_dl, f"{thisMonth}_XML_compr_{i}.zip"),
+                            pdfDir, i, work_set, thisMonth)
+    else:
+      print("Skipping PDF download (SKIP_PDF=1)")
 
     # Create a ZIP file containing specific files from the datev directory
     zip_filename = os.path.join(out_dir_dl, f"EXTF_{thisMonth}.zip")
@@ -363,63 +327,6 @@ class StripeDatevCli(object):
                 print(f"File {file_name} not found, skipping.")
 
     print(f"ZIP file created: {zip_filename}")
-
-  def validate_customers(self, argv):
-    stripe_datev.customer.validate_customers()
-
-  def fill_account_numbers(self, argv):
-    stripe_datev.customer.fill_account_numbers()
-
-  def list_accounts(self, argv):
-    stripe_datev.customer.list_account_numbers(
-      argv[0] if len(argv) > 0 else None)
-
-  def opos(self, argv):
-    if len(argv) > 0:
-      ref = datetime(*list(map(int, argv))) + \
-          timedelta(days=1) - timedelta(seconds=1)
-      status = None
-    else:
-      ref = datetime.now() - timedelta(days=30)
-      status = "open"
-
-    print("Unpaid invoices as of", stripe_datev.config.accounting_tz.localize(ref))
-
-    invoices = stripe.Invoice.list(
-      created={
-        "lte": int(ref.timestamp()),
-        # "gte": int((ref - datedelta.YEAR).timestamp()),
-      },
-      status=status,
-      expand=["data.customer"]
-    ).auto_paging_iter()
-
-    totals = []
-    for invoice in invoices:
-      finalized_at = invoice.status_transitions.get("finalized_at", None)
-      if finalized_at is None or datetime.utcfromtimestamp(finalized_at) > ref:
-        continue
-      marked_uncollectible_at = invoice.status_transitions.get(
-        "marked_uncollectible_at", None)
-      if marked_uncollectible_at is not None and datetime.utcfromtimestamp(marked_uncollectible_at) <= ref:
-        continue
-      voided_at = invoice.status_transitions.get("voided_at", None)
-      if voided_at is not None and datetime.utcfromtimestamp(voided_at) <= ref:
-        continue
-      paid_at = invoice.status_transitions.get("paid_at", None)
-      if paid_at is not None and datetime.utcfromtimestamp(paid_at) <= ref:
-        continue
-
-      customer = stripe_datev.customer.retrieveCustomer(invoice.customer)
-      due_date = datetime.utcfromtimestamp(
-        invoice.due_date if invoice.due_date else invoice.created)
-      total = decimal.Decimal(invoice.total) / 100
-      totals.append(total)
-      print(invoice.number.ljust(13, " "), format(total, ",.2f").rjust(10, " "), "EUR", customer.email.ljust(
-        35, " "), "due", due_date.date(), "({} overdue)".format(ref - due_date) if due_date < ref else "")
-
-    total = reduce(lambda x, y: x + y, totals, decimal.Decimal(0))
-    print("TOTAL        ", format(total, ",.2f").rjust(10, " "), "EUR")
 
 
 if __name__ == '__main__':

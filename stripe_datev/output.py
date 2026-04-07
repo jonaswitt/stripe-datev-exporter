@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from . import config, customer
+from . import config
 import os
 
 fields = [
@@ -199,18 +199,19 @@ def printRecords(textFileHandle, records, invoice_guid_dict: dict = None, fromTi
       buchungstext = record["Buchungstext"]
 
       if (buchungstext.startswith("\"Invoice") or buchungstext.startswith("\"Storno")):
-        invoice_guid = invoice_guid_dict[invoice_no]
-        beleg_link = invoice_guid["guid"]
-        record["Beleglink"] = "BEDI \"{}\"".format(beleg_link)
+        if invoice_no in invoice_guid_dict:
+          beleg_link = invoice_guid_dict[invoice_no]["guid"]
+          record["Beleglink"] = "BEDI \"{}\"".format(beleg_link)
 
       elif (buchungstext.startswith("\"Erstattung")):
-        credit_note_no = next(key for key in invoice_guid_dict if invoice_guid_dict[key].get(
-          "invoice_number", "") == invoice_no)
-        record["Beleglink"] = "BEDI \"{}\"".format(
-          invoice_guid_dict[credit_note_no]["guid"])
+        credit_note_no = next((key for key in invoice_guid_dict if invoice_guid_dict[key].get(
+          "invoice_number", "") == invoice_no), None)
+        if credit_note_no is not None:
+          record["Beleglink"] = "BEDI \"{}\"".format(
+            invoice_guid_dict[credit_note_no]["guid"])
 
     # print(record)
-    recordValues = [record.get(f, '') for f in fields]
+    recordValues = [record.get(f, '') or '' for f in fields]
     textFileHandle.write(";".join(recordValues))
     textFileHandle.write("\n")
 
@@ -227,81 +228,3 @@ def formatDecimal(d):
   return "{0:.2f}".format(d).replace(",", "").replace(".", ",")
 
 
-fields_accounts = [
-  "Konto",
-  "Name (Adressattyp Unternehmen)",
-  "Unternehmensgegenstand",
-  "Name (Adressattyp natürl. Person)",
-  "Vorname (Adressattyp natürl. Person)",
-  "Name (Adressattyp keine Angabe)",
-  "Adressattyp",  # 1 = natürl. Person 2 = Unternehmen
-  "Kurzbezeichnung",
-  "EU-Land",
-  "EU-UStID",
-  "Anrede",
-  "Straße",
-  "Postfach",
-  "Postleitzahl",
-  "Ort",
-  "Land",
-  "Adresszusatz",
-  "E-Mail",
-]
-
-
-def printAccounts(textFileHandle, customers):
-  header = [
-    '"EXTF"',  # DATEV-Format (DTVF - von DATEV erzeugt, EXTF Fremdprogramm)
-    '700',  # Version des DATEV-Formats (141 bedeutet 1.41)
-    # Datenkategorie (21 = Buchungsstapel, 67 = Buchungstextkonstanten, 16 = Debitoren/Kreditoren, 20 = Kontenbeschriftungen usw.)
-    '16',
-    # Formatname (Buchungsstapel, Buchungstextkonstanten, Debitoren/Kreditoren, Kontenbeschriftungen usw.)
-    'Debitoren/Kreditoren',
-    '5',  # Formatversion (bezogen auf Formatname)
-    datetime.today().astimezone(config.accounting_tz).strftime(
-      "%Y%m%d%H%M%S"),  # '20190211202957107', # erzeugt am
-    '',  # importiert am
-    'BH',  # Herkunft
-    '',  # exportiert von
-    '',  # importiert von
-    str(config.berater_nr),  # Beraternummer
-    str(config.mandenten_nr),  # Mandantennummer
-    datetime.today().astimezone(config.accounting_tz).strftime(
-      '%Y') + '0101',  # Wirtschaftsjahresbeginn
-    '6',  # Sachkontenlänge
-    '',  # Datum Beginn Buchungsstapel
-    '',  # Datum Ende Buchungsstapel
-    '',  # Bezeichnung (Vorlaufname, z. B. Buchungsstapel)
-    '',  # Diktatkürzel
-    '0',  # Buchungstyp (bei Buchungsstapel = 1)
-    '0',  # Rechnungslegungszweck
-    '0',  # Festschreibung
-    # 'EUR', # WKZ
-  ]
-  textFileHandle.write(";".join(header))
-  textFileHandle.write("\n")
-
-  textFileHandle.write(";".join(fields_accounts))
-  textFileHandle.write("\n")
-
-  for cus in customers:
-    acc_props = customer.getAccountingProps(cus)
-    vat_id = acc_props["vat_id"]
-
-    record = {
-      "Konto": acc_props["customer_account"],
-      "Name (Adressattyp Unternehmen)": customer.getCustomerName(cus),
-      "Adressattyp": "2",
-      "EU-Land": vat_id[:2] if vat_id is not None else "",
-      "EU-UStID": vat_id[2:] if vat_id is not None else "",
-      "Straße": cus.address.line1 or "",
-      "Adresszusatz": cus.address.line2 or "",
-      "Postleitzahl": cus.address.postal_code or "",
-      "Ort": cus.address.city or "",
-      "Land": cus.address.country or "",
-      "E-Mail": cus.email or "",
-    }
-
-    recordValues = [record.get(f, '') for f in fields_accounts]
-    textFileHandle.write(";".join(recordValues))
-    textFileHandle.write("\n")

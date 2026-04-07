@@ -3,7 +3,7 @@ import decimal
 from datetime import datetime, timezone
 
 from stripe_datev.helpers.invoicehelpers import op_switcher
-from . import customer, dateparser, output, config, invoices
+from . import customer, output, config, invoices
 
 
 def list_dispute_chargebacks(fromTime: datetime, toTime: datetime, customer=None):
@@ -88,22 +88,6 @@ def list_charges(fromTime: datetime, toTime: datetime, customer=None):
     yield trans
 
 
-def find_all_with_fees(fromTime: datetime, toTime: datetime, customer=None):
-  disputes = stripe.BalanceTransaction.list(
-    created={
-      "gte": int(fromTime.timestamp()),
-      "lt": int(toTime.timestamp())
-    },
-    expand=["data.source", "data.source.charge"],
-    # type="charge",
-  ).auto_paging_iter()
-  for trans in disputes:
-    charge = trans.source if trans.source.object == "charge" else trans.source.charge
-    if customer is not None and charge.customer != customer:
-      continue
-    yield trans
-
-
 def create_accounting_records(balance_trans: list):
   records = []
 
@@ -117,12 +101,16 @@ def create_accounting_records(balance_trans: list):
 
     assert trans.currency == "eur"
 
-    invoice_id = charge.invoice
+    invoice_id = getattr(charge, "invoice", None)
+    if not invoice_id:
+      payment_intent = getattr(charge, "payment_intent", None)
+      if payment_intent:
+        invoice_id = invoices.find_invoice_by_payment_intent(payment_intent)
     if invoice_id:
       invoice = invoices.retrieveInvoice(invoice_id)
       number = invoice.number
     else:
-      number = charge.receipt_number
+      number = getattr(charge, "receipt_number", None)
 
     transfer_amount = decimal.Decimal(trans.amount / 100)
 

@@ -1,9 +1,8 @@
-import sys
 from datetime import datetime, timezone
 
 import stripe
 
-from stripe_datev import config, output
+from stripe_datev import config
 
 customers_cached = {}
 
@@ -23,7 +22,7 @@ def retrieveCustomer(id):
 
 
 def getCustomerName(customer):
-  if customer.get("deleted", False):
+  if getattr(customer, "deleted", False):
     return customer.id
   if customer.description is not None:
     return customer.description
@@ -84,7 +83,7 @@ es_canary_islands = [
 ]
 
 
-def getAccountingProps(customer, invoice=None, checkout_session=None):
+def getAccountingProps(customer, invoice=None):
   props = {
     "vat_region": "World",
   }
@@ -92,20 +91,21 @@ def getAccountingProps(customer, invoice=None, checkout_session=None):
   if invoice is None or datetime.fromtimestamp(
       invoice.status_transitions.finalized_at, timezone.utc
   ) >= datetime(2023, 10, 1, 0, 0).astimezone(config.accounting_tz):
-    if not customer.metadata.get("accountNumber", None):
+    if not getattr(customer.metadata, "accountNumber", None):
       print(customer)
       raise Exception("Expected 'accountNumber' in metadata")
     props["customer_account"] = customer.metadata["accountNumber"]
   else:
     props["customer_account"] = config.sammel_debitor
 
-  # address = customer.address or customer.shipping.address
   address = customer.address
   if invoice is not None:
-    if invoice.customer_address is not None:
-      address = invoice.customer_address
-    elif invoice.customer_shipping is not None and invoice.customer_shipping.address is not None:
-      address = invoice.customer_shipping.address
+    customer_address = getattr(invoice, "customer_address", None)
+    customer_shipping = getattr(invoice, "customer_shipping", None)
+    if customer_address is not None:
+      address = customer_address
+    elif customer_shipping is not None and customer_shipping.address is not None:
+      address = customer_shipping.address
 
   # print(invoice)
   if address is None:
@@ -115,10 +115,8 @@ def getAccountingProps(customer, invoice=None, checkout_session=None):
 
   invoice_tax = None
   if invoice is not None:
-    invoice_tax = invoice.get("tax", None)
-  elif checkout_session is not None:
-    invoice_tax = checkout_session.get(
-      "total_details", {}).get("amount_tax", None)
+    total_taxes = getattr(invoice, "total_taxes", None) or []
+    invoice_tax = sum(t["amount"] for t in total_taxes) if total_taxes else None
 
   # use tax status at time of invoice creation
   if invoice is not None and "customer_tax_exempt" in invoice:
@@ -150,18 +148,18 @@ def getAccountingProps(customer, invoice=None, checkout_session=None):
   if country in country_codes_eu:
     props["vat_region"] = "EU"
 
-  if (tax_exempt == "reverse" or tax_exempt == "exempt" or invoice_tax is None or (invoice_tax == 0 and invoice.get("total") != 0)):
+  if (tax_exempt == "reverse" or tax_exempt == "exempt" or invoice_tax is None or (invoice_tax == 0 and getattr(invoice, "total", 0) != 0)):
     if invoice is not None:
       if tax_exempt == "exempt":
         print("Warning: tax exempt customer, treating like 'reverse'", customer.id)
         props["tax_exempt"] = "reverse"
       if tax_exempt == "none":
         print("Warning: taxable customer without tax on invoice, treating like 'reverse'",
-              customer.id, invoice.get("id", "n/a") if invoice is not None else "n/a")
+              customer.id, getattr(invoice, "id", "n/a") if invoice is not None else "n/a")
         props["tax_exempt"] = "reverse"
       if not (invoice_tax is None or invoice_tax == 0):
         print("Warning: tax on invoice of reverse charge customer",
-              invoice.get("id", "n/a") if invoice is not None else "n/a")
+              getattr(invoice, "id", "n/a") if invoice is not None else "n/a")
       if country in country_codes_eu and vat_id is None:
         if country == "ES" and state in es_canary_islands:
           print("Warning: Canary Islands customer without VAT ID", customer.id)
@@ -191,72 +189,5 @@ def getAccountingProps(customer, invoice=None, checkout_session=None):
   return props
 
 
-def getRevenueAccount(customer, invoice=None, checkout_session=None):
-  return getAccountingProps(customer, invoice=invoice, checkout_session=checkout_session)["revenue_account"]
 
 
-def getCustomerAccount(customer, invoice=None, checkout_session=None):
-  return getAccountingProps(customer, invoice=invoice, checkout_session=checkout_session)["customer_account"]
-
-
-def getDatevTaxKey(customer, invoice=None, checkout_session=None):
-  return getAccountingProps(customer, invoice=invoice, checkout_session=checkout_session)["datev_tax_key"]
-
-
-def validate_customers():
-  customer_count = 0
-  for customer in stripe.Customer.list(expand=["data.tax_ids"]).auto_paging_iter():
-    if not customer.address:
-      print("Warning: customer without address", customer.id)
-
-    if customer.tax_exempt == "exempt":
-      print("Warning: exempt customer", customer.id)
-
-    getAccountingProps(customer)
-
-    customer_count += 1
-
-  print("Validated {} customers".format(customer_count))
-
-
-def fill_account_numbers():
-  highest_account_number = None
-  fill_customers = []
-  for customer in stripe.Customer.list().auto_paging_iter():
-    if "accountNumber" in customer.metadata:
-      highest_account_number = int(customer.metadata["accountNumber"])
-      break
-    fill_customers.append(customer)
-
-  if highest_account_number is None:
-    highest_account_number = 10100 - 1
-
-  print("{} customers without account number, highest number is {}".format(
-    len(fill_customers), highest_account_number))
-
-  for customer in reversed(fill_customers):
-    # print(customer.id, customer.metadata)
-
-    highest_account_number += 1
-    metadata_new = {
-      "accountNumber": str(highest_account_number)
-    }
-
-    for old_key in ["subscribedNetPrice", "subscribedProduct", "subscribedProductName", "subscribedTaxRate", "subscribedTotal"]:
-      if old_key in customer.metadata:
-        metadata_new[old_key] = ""
-
-    # print("Update", metadata_new)
-    stripe.Customer.modify(customer.id, metadata=metadata_new)
-
-    print(customer.id, highest_account_number)
-
-
-def list_account_numbers(file_path):
-  customer_it = stripe.Customer.list(
-    expand=["data.tax_ids"]).auto_paging_iter()
-  if file_path is None:
-    output.printAccounts(sys.stdout, customer_it)
-  else:
-    with open(file_path, "w", encoding="latin-1", errors="replace") as fp:
-      output.printAccounts(fp, customer_it)

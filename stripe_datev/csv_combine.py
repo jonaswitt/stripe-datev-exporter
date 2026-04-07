@@ -1,6 +1,4 @@
-import pandas as pd
 import os
-from collections import defaultdict
 
 
 def combine_revenue_extf_csvs(out_path: str, out_dir_dl: str, month: str):

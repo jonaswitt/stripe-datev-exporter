@@ -1,7 +1,7 @@
 import stripe
 import decimal
 from datetime import datetime, timezone
-from . import customer, dateparser, output, config, invoices
+from . import output, config
 
 
 def listTransfersRaw(fromTime, toTime):
@@ -29,7 +29,7 @@ def createAccountingRecords(transfers):
     net_amount = transfer.amount - \
         (transfer.source_transaction.application_fee_amount or 0)
 
-    invoice = transfer.source_transaction.get("invoice", None)
+    invoice = getattr(transfer.source_transaction, "invoice", None)
     invoiceNumber = invoice.number if invoice else None
 
     records.append({

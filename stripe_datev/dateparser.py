@@ -25,10 +25,10 @@ def flatten(t):
 
 
 YEAR_REGEX = re.compile(
-  "(?<=[\D^])(2019|2020|2021|2022|2023|2024|2025|2026)(?=\D|$)", re.M)
+  r"(?<=[\D^])(2019|2020|2021|2022|2023|2024|2025|2026)(?=\D|$)", re.M)
 MONTH_REGEX = re.compile(
-  "(?<=[\W^])({})(?=\W|$)".format("|".join(flatten(MONTHS))), re.M)
-DAY_REGEX = re.compile("(?<=[\D^])([0-9]{1,2})(?:st|nd|rd|th)(?=\W|$)", re.M)
+  r"(?<=[\W^])({})(?=\W|$)".format("|".join(flatten(MONTHS))), re.M)
+DAY_REGEX = re.compile(r"(?<=[\D^])([0-9]{1,2})(?:st|nd|rd|th)(?=\W|$)", re.M)
 
 
 def find_date_range(text, ref_date=None, tz=None):

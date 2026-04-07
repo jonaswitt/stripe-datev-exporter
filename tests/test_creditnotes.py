@@ -15,7 +15,7 @@ class TestCreditNotes(unittest.TestCase):
   def test_list_invoices(self):
     stripe.api_key = os.environ["STRIPE_API_KEY"]
     print(os.environ["STRIPE_API_KEY"])
-    stripe.api_version = "2020-08-27"
+    stripe.api_version = "2026-03-25.dahlia"
     listCreditedInvoices(datetime.datetime(2023, 5, 1),
                          datetime.datetime(2023, 5, 30)),
 
